@@ -1,0 +1,59 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+docs/
+
+# Environment
+.env
+.env.*
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# AI / tooling
+.claude/
+.playwright-mcp/
+opencode.json
+CLAUDE.md
+
+# Screenshots and archives
+*.png
+*.zip
+
+# Secrets
+extension/config.js
+
+# Reference projects
+chrome-extension-web-transcriptor-ai-main/
+
+# Web app (subtitle-chan) — only tracking extension/
+index.html
+package*.json
+postcss.config.js
+tailwind.config.js
+tsconfig*.json
+vite.config.ts
+public/
+src/
+LICENSE
+README.md
+TODO
+.eslintignore
+.eslintrc.cjs
+.prettierignore
+.prettierrc.cjs
+extension/GAS_TRANSLATION_SCRIPT.js
+extension/IMPLEMENTATION_SUMMARY.md
+extension/README.md
+extension/popup.html
+extension/popup.js
