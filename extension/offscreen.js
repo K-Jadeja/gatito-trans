@@ -24,6 +24,7 @@ const LANG_TO_CODE = {
 }
 const TARGET_LANG = 'en'
 let detectedLang = null
+let lockedLang = null // user-pinned source language; overrides Whisper's guess
 
 console.log('[Offscreen] Document loaded')
 
@@ -48,6 +49,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       lastFrenchContext = ''
       lastEnglishContext = ''
       chunkCount = 0
+      detectedLang = null
+      lockedLang = null
+      break
+
+    case 'setLangLock':
+      lockedLang = request.locked ? request.lang : null
+      if (lockedLang) detectedLang = lockedLang
       break
   }
 })
@@ -59,6 +67,14 @@ async function startCapture(streamId) {
     console.log('[Offscreen] Already capturing')
     return
   }
+
+  // Reset state for a new capture session so a previous song's locked
+  // language doesn't leak into the next one.
+  lockedLang = null
+  detectedLang = null
+  lastFrenchContext = ''
+  lastEnglishContext = ''
+  chunkCount = 0
 
   try {
     // Capture audio using the stream ID
@@ -201,8 +217,13 @@ async function processChunk(blob, chunkId) {
     const result = await response.json()
     let frenchText = result.text?.trim()
 
+    // If the user has locked a source language via the badge, force that.
+    // Otherwise let Whisper's guess flow through so the badge can keep
+    // tracking the audio until the user confirms.
     if (result.language) {
-      detectedLang = LANG_TO_CODE[result.language.toLowerCase()] || result.language.substring(0, 2).toLowerCase()
+      const guessed =
+        LANG_TO_CODE[result.language.toLowerCase()] || result.language.substring(0, 2).toLowerCase()
+      detectedLang = lockedLang || guessed
     }
 
     if (frenchText) {

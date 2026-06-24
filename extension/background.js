@@ -10,6 +10,7 @@ let activeTranscribers = new Map() // tabId -> { isCapturing, mode, ... }
 let syncKeyIndex = 0
 let syncLastFrench = {} // tabId -> string
 let syncLastEnglish = {} // tabId -> string
+let syncLockedLang = {} // tabId -> lang code pinned by the user via the badge
 
 const LANG_TO_CODE = {
   english: 'en', french: 'fr', spanish: 'es', german: 'de',
@@ -177,8 +178,25 @@ async function handleContentScriptMessage(request, tabId, sendResponse) {
     case 'clearTranscript':
       syncLastFrench[tabId] = ''
       syncLastEnglish[tabId] = ''
+      delete syncLockedLang[tabId]
       chrome.runtime.sendMessage({
         action: 'clearTranscript',
+        target: 'offscreen',
+      })
+      sendResponse({ success: true })
+      break
+
+    case 'setLangLock':
+      if (request.locked && request.lang) {
+        syncLockedLang[tabId] = request.lang
+      } else {
+        delete syncLockedLang[tabId]
+      }
+      // Forward to offscreen so classic mode honors the same lock
+      chrome.runtime.sendMessage({
+        action: 'setLangLock',
+        locked: !!request.locked,
+        lang: request.lang || null,
         target: 'offscreen',
       })
       sendResponse({ success: true })
@@ -262,6 +280,7 @@ async function handleStopCapture(tabId, sendResponse) {
 
   syncLastFrench[tabId] = ''
   syncLastEnglish[tabId] = ''
+  delete syncLockedLang[tabId]
 
   sendResponse({ success: true })
 }
@@ -277,6 +296,7 @@ function handleCloseTranscriber(tabId, sendResponse) {
 
   delete syncLastFrench[tabId]
   delete syncLastEnglish[tabId]
+  delete syncLockedLang[tabId]
   activeTranscribers.delete(tabId)
 
   cleanupClassic()
@@ -330,10 +350,17 @@ async function processSyncAudioChunk(audioData, tabId) {
     const result = await response.json()
     let text = result.text?.trim()
 
-    let detectedLang = null
+    // If the user has locked a source language via the badge, force that.
+    // Otherwise let Whisper's guess flow through so the badge can keep
+    // tracking the audio until the user confirms.
     if (result.language) {
-      detectedLang =
+      const guessed =
         LANG_TO_CODE[result.language.toLowerCase()] || result.language.substring(0, 2).toLowerCase()
+      if (syncLockedLang[tabId]) {
+        detectedLang = syncLockedLang[tabId]
+      } else {
+        detectedLang = guessed
+      }
     }
 
     if (text) {
@@ -429,6 +456,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     }
     delete syncLastFrench[tabId]
     delete syncLastEnglish[tabId]
+    delete syncLockedLang[tabId]
     activeTranscribers.delete(tabId)
 
     cleanupClassic()

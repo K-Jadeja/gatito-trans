@@ -64,7 +64,11 @@
     #tsc-body { padding: 16px 20px 20px; flex:1; overflow:hidden; min-height:0; display:flex; flex-direction:column; }
     .tsc-line { display:flex; align-items:flex-start; gap:12px; padding:6px 0; flex:1; min-height:80px; overflow:hidden; }
     .tsc-lang { flex-shrink:0; display:flex; align-items:center; justify-content:center; width:28px; height:20px; border-radius:4px; font-size:9px; font-weight:600; letter-spacing:.8px; margin-top:4px; }
-    #tsc-recog .tsc-lang { background:rgba(255,255,255,.1); color:rgba(255,255,255,.7); }
+    #tsc-recog .tsc-lang { background:rgba(255,255,255,.1); color:rgba(255,255,255,.7); cursor:pointer; transition:background .2s,color .2s; user-select:none; }
+    #tsc-recog .tsc-lang:hover { background:rgba(255,255,255,.18); color:#fff; }
+    #tsc-recog .tsc-lang.tsc-lang-locked { background:rgba(48,209,88,.18); color:#30d158; padding-left:6px; padding-right:7px; width:auto; min-width:28px; }
+    #tsc-recog .tsc-lang.tsc-lang-locked:hover { background:rgba(48,209,88,.28); }
+    #tsc-recog .tsc-lang .tsc-lock-icon { width:9px; height:9px; margin-right:4px; flex-shrink:0; }
     #tsc-trans .tsc-lang { background:rgba(100,160,255,.12); color:rgba(140,180,255,.8); }
     .tsc-text { flex:1; height:100%; line-height:1.55; transition:color .2s; display:block; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.08) transparent; }
     .tsc-text::-webkit-scrollbar { width:3px; }
@@ -221,6 +225,7 @@
   let syncPlayer = null
   let capturing = false
   let lastSourceLang = null
+  let lockedSourceLang = null
 
   // ══════════════════════════════════════════════════════════════════
   // DRAG TO REPOSITION
@@ -438,6 +443,8 @@
     recogText.classList.add('tsc-placeholder')
     transText.textContent = 'Translation will appear here'
     transText.classList.add('tsc-placeholder')
+    lockedSourceLang = null
+    renderSourceLangBadge()
     chrome.runtime.sendMessage({ action: 'clearTranscript' })
   }
 
@@ -453,6 +460,66 @@
   // MESSAGE HANDLER
   // ══════════════════════════════════════════════════════════════════
 
+  // ══════════════════════════════════════════════════════════════════
+  // SOURCE LANGUAGE LOCK (click the badge to pin the guess)
+  // ══════════════════════════════════════════════════════════════════
+
+  function renderSourceLangBadge() {
+    const code = (lockedSourceLang || lastSourceLang || '').toUpperCase()
+    if (lockedSourceLang) {
+      sourceLangEl.classList.add('tsc-lang-locked')
+      if (!sourceLangEl.querySelector('.tsc-lock-icon')) {
+        const ns = 'http://www.w3.org/2000/svg'
+        const svg = document.createElementNS(ns, 'svg')
+        svg.setAttribute('class', 'tsc-lock-icon')
+        svg.setAttribute('viewBox', '0 0 12 12')
+        svg.setAttribute('fill', 'none')
+        svg.setAttribute('stroke', 'currentColor')
+        svg.setAttribute('stroke-width', '1.6')
+        svg.setAttribute('stroke-linecap', 'round')
+        svg.setAttribute('stroke-linejoin', 'round')
+        svg.innerHTML = `
+          <rect x="3" y="6" width="6" height="4.5" rx="1" fill="currentColor" opacity=".85" stroke="none"/>
+          <path d="M4.5 6V4.3a1.5 1.5 0 013 0V6"/>
+        `
+        sourceLangEl.insertBefore(svg, sourceLangEl.firstChild)
+      }
+      sourceLangEl.title = `Locked to ${lockedSourceLang.toUpperCase()} — click to unlock`
+    } else {
+      sourceLangEl.classList.remove('tsc-lang-locked')
+      const icon = sourceLangEl.querySelector('.tsc-lock-icon')
+      if (icon) icon.remove()
+      sourceLangEl.title = lastSourceLang ? 'Click to lock the detected language' : ''
+    }
+    // Update the trailing text node without disturbing the icon
+    const last = sourceLangEl.lastChild
+    if (last && last.nodeType === Node.TEXT_NODE) {
+      last.nodeValue = code || '··'
+    } else {
+      sourceLangEl.appendChild(document.createTextNode(code || '··'))
+    }
+  }
+
+  sourceLangEl.addEventListener('click', (e) => {
+    e.stopPropagation()
+    if (lockedSourceLang) {
+      lockedSourceLang = null
+      chrome.runtime.sendMessage({ action: 'setLangLock', locked: false })
+    } else if (lastSourceLang) {
+      lockedSourceLang = lastSourceLang
+      chrome.runtime.sendMessage({
+        action: 'setLangLock',
+        locked: true,
+        lang: lastSourceLang,
+      })
+    }
+    renderSourceLangBadge()
+  })
+
+  // ══════════════════════════════════════════════════════════════════
+  // MESSAGE HANDLER
+  // ══════════════════════════════════════════════════════════════════
+
   chrome.runtime.onMessage.addListener((request) => {
     switch (request.action) {
       case 'updateFrench':
@@ -461,10 +528,12 @@
         recogText.scrollTop = recogText.scrollHeight
         if (request.langCode && request.langCode !== lastSourceLang) {
           lastSourceLang = request.langCode
-          sourceLangEl.textContent = request.langCode.toUpperCase()
-          sourceLangEl.classList.remove('tsc-lang-pop')
-          void sourceLangEl.offsetWidth
-          sourceLangEl.classList.add('tsc-lang-pop')
+          renderSourceLangBadge()
+          if (!lockedSourceLang) {
+            sourceLangEl.classList.remove('tsc-lang-pop')
+            void sourceLangEl.offsetWidth
+            sourceLangEl.classList.add('tsc-lang-pop')
+          }
         }
         if (dot.classList.contains('buffering')) setLive(true)
         break
