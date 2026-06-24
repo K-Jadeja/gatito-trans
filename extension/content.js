@@ -29,17 +29,18 @@
       border-radius: 16px; border: 1px solid rgba(255,255,255,.08);
       box-shadow: 0 24px 80px rgba(0,0,0,.5), 0 0 0 1px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.06);
       overflow: hidden;
+      display: flex; flex-direction: column;
     }
     #tsc-dot { width:7px; height:7px; border-radius:50%; background:rgba(255,255,255,.2); transition:all .3s; }
     #tsc-dot.live { background:#30d158; box-shadow:0 0 8px rgba(48,209,88,.6); animation:tsc-pulse 2s ease-in-out infinite; }
     #tsc-dot.buffering { background:#ff9f0a; box-shadow:0 0 8px rgba(255,159,10,.6); animation:tsc-pulse 1s ease-in-out infinite; }
     @keyframes tsc-pulse { 0%,100%{box-shadow:0 0 8px rgba(48,209,88,.4)} 50%{box-shadow:0 0 16px rgba(48,209,88,.7)} }
-    #tsc-body { padding: 16px 20px 20px; }
-    .tsc-line { display:flex; align-items:flex-start; gap:12px; padding:6px 0; }
+    #tsc-body { padding: 16px 20px 20px; flex:1; overflow:hidden; min-height:0; display:flex; flex-direction:column; }
+    .tsc-line { display:flex; align-items:flex-start; gap:12px; padding:6px 0; flex:1; min-height:80px; overflow:hidden; }
     .tsc-lang { flex-shrink:0; display:flex; align-items:center; justify-content:center; width:28px; height:20px; border-radius:4px; font-size:9px; font-weight:600; letter-spacing:.8px; margin-top:4px; }
     #tsc-recog .tsc-lang { background:rgba(255,255,255,.1); color:rgba(255,255,255,.7); }
     #tsc-trans .tsc-lang { background:rgba(100,160,255,.12); color:rgba(140,180,255,.8); }
-    .tsc-text { flex:1; line-height:1.55; transition:color .2s; display:block; max-height:80px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.08) transparent; }
+    .tsc-text { flex:1; height:100%; line-height:1.55; transition:color .2s; display:block; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.08) transparent; }
     .tsc-text::-webkit-scrollbar { width:3px; }
     .tsc-text::-webkit-scrollbar-thumb { background:rgba(255,255,255,.08); border-radius:3px; }
     #tsc-recog .tsc-text { color:#f5f5f7; font-size:19px; font-weight:400; letter-spacing:-.01em; }
@@ -77,6 +78,19 @@
     #tsc-drag:active { cursor: grabbing; }
     #tab-transcriber-root.tsc-dragging,
     #tab-transcriber-root.tsc-dragging * { cursor: grabbing !important; user-select: none; }
+    #tsc-resize {
+      position: absolute; top: 0; left: 0;
+      width: 18px; height: 18px;
+      cursor: nwse-resize;
+      color: rgba(255,255,255,.35);
+      display: flex; align-items: center; justify-content: center;
+      transition: color .2s, background .2s;
+      border-radius: 4px;
+      z-index: 2;
+    }
+    #tsc-resize:hover { color: rgba(255,255,255,.85); background: rgba(255,255,255,.06); }
+    #tab-transcriber-root.tsc-resizing,
+    #tab-transcriber-root.tsc-resizing * { cursor: nwse-resize !important; user-select: none; }
   `
   document.head.appendChild(style)
 
@@ -139,9 +153,16 @@
         </button>
       </div>
     </div>
+    <div id="tsc-resize" title="Drag to resize" aria-label="Resize">
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <line x1="2" y1="10" x2="10" y2="2"/>
+        <line x1="5" y1="10" x2="10" y2="5"/>
+      </svg>
+    </div>
   `
   document.body.appendChild(root)
 
+  const card = root.querySelector('#tsc-card')
   const recogText = root.querySelector('#tsc-recog .tsc-text')
   const transText = root.querySelector('#tsc-trans .tsc-text')
   const startBtn = root.querySelector('#tsc-start')
@@ -190,6 +211,25 @@
     }
   } catch (e) {}
 
+  // Restore last size (if user has resized the card before)
+  try {
+    const savedSize = JSON.parse(localStorage.getItem('tsc-size') || 'null')
+    if (
+      savedSize &&
+      Number.isFinite(savedSize.width) &&
+      Number.isFinite(savedSize.height) &&
+      savedSize.width >= 320 &&
+      savedSize.height >= 200 &&
+      savedSize.width <= window.innerWidth * 0.95 &&
+      savedSize.height <= window.innerHeight * 0.95
+    ) {
+      root.style.width = savedSize.width + 'px'
+      root.style.height = savedSize.height + 'px'
+      card.style.width = '100%'
+      card.style.height = '100%'
+    }
+  } catch (e) {}
+
   const dragBar = root.querySelector('#tsc-drag')
   let isDragging = false
   let dragOffsetX = 0
@@ -228,6 +268,77 @@
     root.classList.remove('tsc-dragging')
     try {
       const rect = root.getBoundingClientRect()
+      localStorage.setItem('tsc-position', JSON.stringify({ top: rect.top, left: rect.left }))
+    } catch (e) {}
+  })
+
+  // ══════════════════════════════════════════════════════════════════
+  // RESIZE (top-left corner)
+  // ══════════════════════════════════════════════════════════════════
+
+  const RESIZE_MIN_W = 320
+  const RESIZE_MIN_H = 200
+  const resizeHandle = root.querySelector('#tsc-resize')
+  let isResizing = false
+  let resizeOrigin = null
+
+  // Top-left follows the mouse, bottom-right stays fixed.
+  // When clamped, the left/top shift so the bottom-right doesn't move.
+  function clampResize(start, newWidth, newHeight) {
+    const maxW = Math.max(RESIZE_MIN_W, Math.floor(window.innerWidth * 0.9))
+    const maxH = Math.max(RESIZE_MIN_H, Math.floor(window.innerHeight * 0.9))
+    const w = Math.max(RESIZE_MIN_W, Math.min(maxW, newWidth))
+    const h = Math.max(RESIZE_MIN_H, Math.min(maxH, newHeight))
+    return {
+      left: start.left + start.width - w,
+      top: start.top + start.height - h,
+      width: w,
+      height: h,
+    }
+  }
+
+  resizeHandle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    isResizing = true
+    const rect = root.getBoundingClientRect()
+    resizeOrigin = {
+      mouseX: e.clientX,
+      mouseY: e.clientY,
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    }
+    root.classList.add('tsc-resizing')
+  })
+
+  document.addEventListener('mousemove', (e) => {
+    if (!isResizing) return
+    const dx = e.clientX - resizeOrigin.mouseX
+    const dy = e.clientY - resizeOrigin.mouseY
+    const { left, top, width, height } = clampResize(
+      resizeOrigin,
+      resizeOrigin.width - dx,
+      resizeOrigin.height - dy
+    )
+    root.style.left = left + 'px'
+    root.style.top = top + 'px'
+    root.style.width = width + 'px'
+    root.style.height = height + 'px'
+    card.style.width = '100%'
+    card.style.height = '100%'
+  })
+
+  document.addEventListener('mouseup', () => {
+    if (!isResizing) return
+    isResizing = false
+    root.classList.remove('tsc-resizing')
+    try {
+      const rect = root.getBoundingClientRect()
+      localStorage.setItem('tsc-size', JSON.stringify({ width: rect.width, height: rect.height }))
+      // Resize also moves the top-left, so persist the new position too
       localStorage.setItem('tsc-position', JSON.stringify({ top: rect.top, left: rect.left }))
     } catch (e) {}
   })
