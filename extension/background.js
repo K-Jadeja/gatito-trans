@@ -194,9 +194,25 @@ async function handleStartCapture(tabId, sendResponse) {
   try {
     await setupOffscreenDocument()
 
-    const streamId = await chrome.tabCapture.getMediaStreamId({
-      targetTabId: tabId,
-    })
+    // tabCapture.getMediaStreamId can briefly fail with "active stream"
+    // after a previous capture was just torn down — Chrome hasn't released
+    // the tab's stream handle yet. Retry a few times before giving up.
+    let streamId = null
+    let lastErr = null
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        streamId = await chrome.tabCapture.getMediaStreamId({
+          targetTabId: tabId,
+        })
+        break
+      } catch (e) {
+        lastErr = e
+        console.warn(`[Background] tabCapture attempt ${attempt + 1} failed:`, e.message)
+        await new Promise((r) => setTimeout(r, 300))
+      }
+    }
+
+    if (!streamId) throw lastErr || new Error('Failed to acquire tab stream')
 
     console.log('[Background] Got stream ID for tab', tabId)
 
@@ -280,7 +296,8 @@ function cleanupClassic() {
 // --- Sync mode audio processing (runs directly in background, no offscreen needed) ---
 
 async function processSyncAudioChunk(audioData, tabId) {
-  if (!activeTranscribers.has(tabId)) return
+  const state = activeTranscribers.get(tabId)
+  if (!state || !state.isCapturing || state.mode !== 'sync') return
 
   try {
     const apiKey = GROQ_API_KEYS[syncKeyIndex]

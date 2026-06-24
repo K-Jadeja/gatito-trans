@@ -2,13 +2,39 @@
 ;(function () {
   'use strict'
 
-  if (document.getElementById('tab-transcriber-root')) return
+  // ── Takeover cleanup ──
+  // A previous IIFE may still be alive in this isolated world. Stop any
+  // orphaned SyncPlayer so it doesn't keep muting the source video or
+  // firing audio chunks into a stale background state, then strip the
+  // leftover DOM before building a fresh UI.
+  if (window.__tscSyncPlayer) {
+    try {
+      window.__tscSyncPlayer.stop()
+    } catch (e) {}
+  }
+  window.__tscSyncPlayer = null
+
+  document.querySelectorAll('video').forEach((v) => {
+    if (v.style && v.style.zIndex === '2147483646') {
+      try {
+        v.pause()
+        v.src = ''
+        v.remove()
+      } catch (e) {}
+    }
+  })
+
+  const oldRoot = document.getElementById('tab-transcriber-root')
+  if (oldRoot) oldRoot.remove()
+  const oldStyle = document.getElementById('tab-transcriber-style')
+  if (oldStyle) oldStyle.remove()
 
   // ══════════════════════════════════════════════════════════════════
   // STYLES
   // ══════════════════════════════════════════════════════════════════
 
   const style = document.createElement('style')
+  style.id = 'tab-transcriber-style'
   style.textContent = `
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap');
 
@@ -382,6 +408,7 @@
     }
 
     syncPlayer = new SyncPlayer(video)
+    window.__tscSyncPlayer = syncPlayer
 
     chrome.runtime.sendMessage({ action: 'startSyncCapture' }, (resp) => {
       if (resp?.success) {
@@ -515,6 +542,7 @@
       }
       this.segments.forEach((s) => URL.revokeObjectURL(s.url))
       this.segments = []
+      if (window.__tscSyncPlayer === this) window.__tscSyncPlayer = null
     }
 
     // ── Audio → transcription ──
