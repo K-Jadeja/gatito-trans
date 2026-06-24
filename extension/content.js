@@ -35,13 +35,13 @@
     #tsc-dot.buffering { background:#ff9f0a; box-shadow:0 0 8px rgba(255,159,10,.6); animation:tsc-pulse 1s ease-in-out infinite; }
     @keyframes tsc-pulse { 0%,100%{box-shadow:0 0 8px rgba(48,209,88,.4)} 50%{box-shadow:0 0 16px rgba(48,209,88,.7)} }
     #tsc-body { padding: 16px 20px 20px; }
-    .tsc-line { display:flex; align-items:flex-start; gap:12px; padding:6px 0; max-height:80px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.08) transparent; }
-    .tsc-line::-webkit-scrollbar { width:3px; }
-    .tsc-line::-webkit-scrollbar-thumb { background:rgba(255,255,255,.08); border-radius:3px; }
+    .tsc-line { display:flex; align-items:flex-start; gap:12px; padding:6px 0; }
     .tsc-lang { flex-shrink:0; display:flex; align-items:center; justify-content:center; width:28px; height:20px; border-radius:4px; font-size:9px; font-weight:600; letter-spacing:.8px; margin-top:4px; }
     #tsc-recog .tsc-lang { background:rgba(255,255,255,.1); color:rgba(255,255,255,.7); }
     #tsc-trans .tsc-lang { background:rgba(100,160,255,.12); color:rgba(140,180,255,.8); }
-    .tsc-text { flex:1; line-height:1.55; transition:color .2s; }
+    .tsc-text { flex:1; line-height:1.55; transition:color .2s; display:block; max-height:80px; overflow-y:auto; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.08) transparent; }
+    .tsc-text::-webkit-scrollbar { width:3px; }
+    .tsc-text::-webkit-scrollbar-thumb { background:rgba(255,255,255,.08); border-radius:3px; }
     #tsc-recog .tsc-text { color:#f5f5f7; font-size:19px; font-weight:400; letter-spacing:-.01em; }
     #tsc-trans .tsc-text { color:rgba(255,255,255,.45); font-size:14px; font-weight:300; letter-spacing:.01em; }
     .tsc-placeholder { color:rgba(255,255,255,.15) !important; font-style:normal !important; }
@@ -144,8 +144,6 @@
 
   const recogText = root.querySelector('#tsc-recog .tsc-text')
   const transText = root.querySelector('#tsc-trans .tsc-text')
-  const recogLine = root.querySelector('#tsc-recog')
-  const transLine = root.querySelector('#tsc-trans')
   const startBtn = root.querySelector('#tsc-start')
   const stopBtn = root.querySelector('#tsc-stop')
   const clearBtn = root.querySelector('#tsc-clear')
@@ -322,7 +320,7 @@
       case 'updateFrench':
         recogText.classList.remove('tsc-placeholder')
         recogText.textContent = request.text
-        recogLine.scrollTop = recogLine.scrollHeight
+        recogText.scrollTop = recogText.scrollHeight
         if (request.langCode && request.langCode !== lastSourceLang) {
           lastSourceLang = request.langCode
           sourceLangEl.textContent = request.langCode.toUpperCase()
@@ -335,7 +333,7 @@
       case 'updateEnglish':
         transText.classList.remove('tsc-placeholder')
         transText.textContent = request.text
-        transLine.scrollTop = transLine.scrollHeight
+        transText.scrollTop = transText.scrollHeight
         if (request.targetLangCode) targetLangEl.textContent = request.targetLangCode.toUpperCase()
         break
       case 'closeTranscriber':
