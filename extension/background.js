@@ -1,10 +1,27 @@
 // Background service worker - Coordinates between content script and offscreen document
 
+importScripts('config.js')
+
 let offscreenDocumentPath = 'offscreen.html'
 let creatingOffscreen = false
-let activeTranscribers = new Map() // tabId -> { isCapturing, ... }
+let activeTranscribers = new Map() // tabId -> { isCapturing, mode, ... }
 
-// Create offscreen document
+// Sync mode state per tab
+let syncKeyIndex = 0
+let syncLastFrench = {} // tabId -> string
+let syncLastEnglish = {} // tabId -> string
+
+const LANG_TO_CODE = {
+  english: 'en', french: 'fr', spanish: 'es', german: 'de',
+  italian: 'it', portuguese: 'pt', japanese: 'ja', korean: 'ko',
+  chinese: 'zh', russian: 'ru', arabic: 'ar', hindi: 'hi',
+  dutch: 'nl', polish: 'pl', turkish: 'tr', swedish: 'sv',
+  norwegian: 'no', danish: 'da', finnish: 'fi', czech: 'cs',
+  greek: 'el', hebrew: 'he', hungarian: 'hu', thai: 'th',
+  vietnamese: 'vi', indonesian: 'id', ukrainian: 'uk', romanian: 'ro',
+}
+
+// Create offscreen document (for non-sync mode)
 async function setupOffscreenDocument() {
   if (creatingOffscreen) {
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -14,13 +31,11 @@ async function setupOffscreenDocument() {
   creatingOffscreen = true
 
   try {
-    // Check if exists
     if (await hasOffscreenDocument()) {
       creatingOffscreen = false
       return
     }
 
-    // Create offscreen document
     await chrome.offscreen.createDocument({
       url: offscreenDocumentPath,
       reasons: ['USER_MEDIA'],
@@ -63,24 +78,21 @@ chrome.action.onClicked.addListener(async (tab) => {
     // Close transcriber
     const state = activeTranscribers.get(tabId)
 
-    if (state.isCapturing) {
-      // Stop capture via offscreen
+    if (state.isCapturing && state.mode === 'classic') {
       chrome.runtime.sendMessage({
         action: 'stopCapture',
         target: 'offscreen',
       })
     }
 
-    // Close UI
     try {
       await chrome.tabs.sendMessage(tabId, { action: 'closeTranscriber' })
     } catch (e) {}
 
     activeTranscribers.delete(tabId)
 
-    // Close offscreen if no more active transcriptions
-    if (activeTranscribers.size === 0) {
-      await closeOffscreenDocument()
+    if (state.mode === 'classic') {
+      cleanupClassic()
     }
   } else {
     // Inject transcriber UI
@@ -90,7 +102,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         files: ['content.js'],
       })
 
-      activeTranscribers.set(tabId, { isCapturing: false })
+      activeTranscribers.set(tabId, { isCapturing: false, mode: null })
       console.log('[Background] Transcriber UI injected for tab:', tabId)
     } catch (e) {
       console.error('[Background] Failed to inject transcriber:', e)
@@ -105,14 +117,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // Handle messages from content script
   if (senderTabId) {
     handleContentScriptMessage(request, senderTabId, sendResponse)
-    return true // Keep channel open for async response
+    return true
   }
 
-  // Handle messages from offscreen document
+  // Handle messages from offscreen document (classic mode)
   if (request.action === 'transcriptionComplete' || request.action === 'translationComplete') {
     const tabId = request.tabId
     if (tabId && activeTranscribers.has(tabId)) {
-      // Forward to content script
       chrome.tabs
         .sendMessage(tabId, {
           action: request.action === 'transcriptionComplete' ? 'updateFrench' : 'updateEnglish',
@@ -121,7 +132,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           ...(request.targetLangCode && { targetLangCode: request.targetLangCode }),
         })
         .catch(() => {
-          // Tab closed
           activeTranscribers.delete(tabId)
         })
     }
@@ -148,7 +158,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 async function handleContentScriptMessage(request, tabId, sendResponse) {
   switch (request.action) {
     case 'startCapture':
-      await handleStartCapture(tabId, sendResponse)
+      await handleStartCapture(tabId, sendResponse, 'classic')
+      break
+
+    case 'startSyncCapture':
+      await handleStartSyncCapture(tabId, sendResponse)
+      break
+
+    case 'processAudioChunk':
+      processSyncAudioChunk(request.audioData, tabId)
+      sendResponse({ ok: true })
       break
 
     case 'stopCapture':
@@ -156,6 +175,8 @@ async function handleContentScriptMessage(request, tabId, sendResponse) {
       break
 
     case 'clearTranscript':
+      syncLastFrench[tabId] = ''
+      syncLastEnglish[tabId] = ''
       chrome.runtime.sendMessage({
         action: 'clearTranscript',
         target: 'offscreen',
@@ -164,36 +185,21 @@ async function handleContentScriptMessage(request, tabId, sendResponse) {
       break
 
     case 'closeTranscriber':
-      const state = activeTranscribers.get(tabId)
-      if (state?.isCapturing) {
-        chrome.runtime.sendMessage({
-          action: 'stopCapture',
-          target: 'offscreen',
-        })
-      }
-      activeTranscribers.delete(tabId)
-
-      if (activeTranscribers.size === 0) {
-        await closeOffscreenDocument()
-      }
-      sendResponse({ success: true })
+      handleCloseTranscriber(tabId, sendResponse)
       break
   }
 }
 
 async function handleStartCapture(tabId, sendResponse) {
   try {
-    // Setup offscreen document
     await setupOffscreenDocument()
 
-    // Get stream ID
     const streamId = await chrome.tabCapture.getMediaStreamId({
       targetTabId: tabId,
     })
 
     console.log('[Background] Got stream ID for tab', tabId)
 
-    // Send to offscreen document
     chrome.runtime.sendMessage({
       action: 'startCapture',
       streamId: streamId,
@@ -201,9 +207,9 @@ async function handleStartCapture(tabId, sendResponse) {
       target: 'offscreen',
     })
 
-    // Update state
     const state = activeTranscribers.get(tabId) || {}
     state.isCapturing = true
+    state.mode = 'classic'
     activeTranscribers.set(tabId, state)
 
     sendResponse({ success: true })
@@ -213,35 +219,195 @@ async function handleStartCapture(tabId, sendResponse) {
   }
 }
 
-async function handleStopCapture(tabId, sendResponse) {
-  chrome.runtime.sendMessage({
-    action: 'stopCapture',
-    target: 'offscreen',
-  })
+async function handleStartSyncCapture(tabId, sendResponse) {
+  syncLastFrench[tabId] = ''
+  syncLastEnglish[tabId] = ''
 
+  const state = activeTranscribers.get(tabId) || {}
+  state.isCapturing = true
+  state.mode = 'sync'
+  activeTranscribers.set(tabId, state)
+
+  sendResponse({ success: true })
+}
+
+async function handleStopCapture(tabId, sendResponse) {
   const state = activeTranscribers.get(tabId)
+  if (state?.mode === 'classic') {
+    chrome.runtime.sendMessage({
+      action: 'stopCapture',
+      target: 'offscreen',
+    })
+  }
+
   if (state) {
     state.isCapturing = false
   }
 
+  syncLastFrench[tabId] = ''
+  syncLastEnglish[tabId] = ''
+
   sendResponse({ success: true })
+}
+
+function handleCloseTranscriber(tabId, sendResponse) {
+  const state = activeTranscribers.get(tabId)
+  if (state?.isCapturing && state?.mode === 'classic') {
+    chrome.runtime.sendMessage({
+      action: 'stopCapture',
+      target: 'offscreen',
+    })
+  }
+
+  delete syncLastFrench[tabId]
+  delete syncLastEnglish[tabId]
+  activeTranscribers.delete(tabId)
+
+  cleanupClassic()
+
+  sendResponse({ success: true })
+}
+
+function cleanupClassic() {
+  const hasClassic = Array.from(activeTranscribers.values()).some(
+    (s) => s.mode === 'classic' && s.isCapturing
+  )
+  if (!hasClassic && activeTranscribers.size === 0) {
+    closeOffscreenDocument()
+  }
+}
+
+// --- Sync mode audio processing (runs directly in background, no offscreen needed) ---
+
+async function processSyncAudioChunk(audioData, tabId) {
+  if (!activeTranscribers.has(tabId)) return
+
+  try {
+    const apiKey = GROQ_API_KEYS[syncKeyIndex]
+    syncKeyIndex = (syncKeyIndex + 1) % GROQ_API_KEYS.length
+
+    const blob = new Blob([new Uint8Array(audioData)], { type: 'audio/webm' })
+
+    if (blob.size < 2000) return
+
+    const formData = new FormData()
+    formData.append('file', blob, 'audio.webm')
+    formData.append('model', 'whisper-large-v3')
+    formData.append('response_format', 'verbose_json')
+
+    if (syncLastFrench[tabId]) {
+      formData.append('prompt', syncLastFrench[tabId].slice(-224))
+    }
+
+    const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: formData,
+    })
+
+    if (!response.ok) {
+      if (response.status === 429) return
+      throw new Error('Transcription failed: ' + response.status)
+    }
+
+    const result = await response.json()
+    let text = result.text?.trim()
+
+    let detectedLang = null
+    if (result.language) {
+      detectedLang =
+        LANG_TO_CODE[result.language.toLowerCase()] || result.language.substring(0, 2).toLowerCase()
+    }
+
+    if (text) {
+      text = deduplicateText(syncLastFrench[tabId] || '', text)
+
+      if (text) {
+        syncLastFrench[tabId] = (syncLastFrench[tabId] || '') + text + ' '
+
+        chrome.tabs
+          .sendMessage(tabId, {
+            action: 'updateFrench',
+            text: syncLastFrench[tabId],
+            langCode: detectedLang,
+          })
+          .catch(() => {})
+
+        if (detectedLang !== 'en') {
+          translateSyncText(text, detectedLang || 'auto', tabId)
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[Background] Sync chunk error:', e)
+  }
+}
+
+async function translateSyncText(text, sourceLang, tabId) {
+  try {
+    const url = `${GAS_URL}?text=${encodeURIComponent(text)}&source=${sourceLang}&target=en`
+
+    const response = await fetch(url)
+    if (!response.ok) throw new Error('Translation failed: ' + response.status)
+
+    let englishText = await response.text()
+    try {
+      const parsed = JSON.parse(englishText)
+      if (typeof parsed === 'string') englishText = parsed
+    } catch (e) {}
+
+    if (englishText?.trim()) {
+      englishText = deduplicateText(syncLastEnglish[tabId] || '', englishText.trim())
+
+      if (englishText) {
+        syncLastEnglish[tabId] = (syncLastEnglish[tabId] || '') + englishText + ' '
+
+        chrome.tabs
+          .sendMessage(tabId, {
+            action: 'updateEnglish',
+            text: syncLastEnglish[tabId],
+            targetLangCode: 'en',
+          })
+          .catch(() => {})
+      }
+    }
+  } catch (e) {
+    console.error('[Background] Sync translation error:', e)
+  }
+}
+
+function deduplicateText(prevText, newText) {
+  if (!prevText || !newText) return newText
+
+  const prevWords = prevText.toLowerCase().split(/\s+/)
+  const newWords = newText.split(/\s+/)
+  const newWordsLower = newText.toLowerCase().split(/\s+/)
+
+  for (let overlap = Math.min(5, prevWords.length, newWords.length); overlap >= 1; overlap--) {
+    const prevEnd = prevWords.slice(-overlap)
+    const newStart = newWordsLower.slice(0, overlap)
+    if (prevEnd.join(' ') === newStart.join(' ')) {
+      return newWords.slice(overlap).join(' ')
+    }
+  }
+  return newText
 }
 
 // Clean up when tabs are closed
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (activeTranscribers.has(tabId)) {
     const state = activeTranscribers.get(tabId)
-    if (state.isCapturing) {
+    if (state.isCapturing && state.mode === 'classic') {
       chrome.runtime.sendMessage({
         action: 'stopCapture',
         target: 'offscreen',
       })
     }
+    delete syncLastFrench[tabId]
+    delete syncLastEnglish[tabId]
     activeTranscribers.delete(tabId)
 
-    if (activeTranscribers.size === 0) {
-      closeOffscreenDocument()
-    }
+    cleanupClassic()
   }
 })
 
