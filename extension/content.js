@@ -144,6 +144,8 @@
 
   const recogText = root.querySelector('#tsc-recog .tsc-text')
   const transText = root.querySelector('#tsc-trans .tsc-text')
+  const recogLine = root.querySelector('#tsc-recog')
+  const transLine = root.querySelector('#tsc-trans')
   const startBtn = root.querySelector('#tsc-start')
   const stopBtn = root.querySelector('#tsc-stop')
   const clearBtn = root.querySelector('#tsc-clear')
@@ -320,7 +322,7 @@
       case 'updateFrench':
         recogText.classList.remove('tsc-placeholder')
         recogText.textContent = request.text
-        recogText.scrollTop = recogText.scrollHeight
+        recogLine.scrollTop = recogLine.scrollHeight
         if (request.langCode && request.langCode !== lastSourceLang) {
           lastSourceLang = request.langCode
           sourceLangEl.textContent = request.langCode.toUpperCase()
@@ -333,7 +335,7 @@
       case 'updateEnglish':
         transText.classList.remove('tsc-placeholder')
         transText.textContent = request.text
-        transText.scrollTop = transText.scrollHeight
+        transLine.scrollTop = transLine.scrollHeight
         if (request.targetLangCode) targetLangEl.textContent = request.targetLangCode.toUpperCase()
         break
       case 'closeTranscriber':
