@@ -206,11 +206,12 @@ async function processChunk(blob, chunkId) {
     }
 
     if (frenchText) {
+      const prevSource = lastFrenchContext
       // Deduplicate
-      frenchText = deduplicateText(lastFrenchContext, frenchText)
+      frenchText = deduplicateText(prevSource, frenchText)
 
       if (frenchText) {
-        lastFrenchContext += frenchText + ' '
+        lastFrenchContext = prevSource + frenchText + ' '
 
         // Send to background to forward to content script
         chrome.runtime.sendMessage({
@@ -222,7 +223,7 @@ async function processChunk(blob, chunkId) {
 
         // Translate (skip if source is already the target language)
         if (detectedLang !== TARGET_LANG) {
-          translateText(frenchText, detectedLang || 'auto')
+          translateText(frenchText, detectedLang || 'auto', prevSource)
         }
       }
     }
@@ -231,11 +232,17 @@ async function processChunk(blob, chunkId) {
   }
 }
 
-async function translateText(text, sourceLang = 'auto') {
+async function translateText(text, sourceLang = 'auto', prevSource) {
   console.log('[Offscreen] Translating:', text.substring(0, 50) + '...')
 
   try {
-    const url = `${GAS_URL}?text=${encodeURIComponent(text)}&source=${sourceLang}&target=${TARGET_LANG}`
+    // Prepend the last chunk of previous source text as context so the
+    // translator can disambiguate pronouns, references, and fragmented
+    // speech. deduplicateText() will strip the repeated portion off the
+    // result before it gets appended to the cumulative English.
+    const context = (prevSource || '').slice(-300).trim()
+    const fullText = context ? context + ' ' + text : text
+    const url = `${GAS_URL}?text=${encodeURIComponent(fullText)}&source=${sourceLang}&target=${TARGET_LANG}`
     console.log('[Offscreen] GAS URL:', url.substring(0, 100) + '...')
 
     const response = await fetch(url)

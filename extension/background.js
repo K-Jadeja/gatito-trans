@@ -320,10 +320,11 @@ async function processSyncAudioChunk(audioData, tabId) {
     }
 
     if (text) {
-      text = deduplicateText(syncLastFrench[tabId] || '', text)
+      const prevSource = syncLastFrench[tabId] || ''
+      text = deduplicateText(prevSource, text)
 
       if (text) {
-        syncLastFrench[tabId] = (syncLastFrench[tabId] || '') + text + ' '
+        syncLastFrench[tabId] = prevSource + text + ' '
 
         chrome.tabs
           .sendMessage(tabId, {
@@ -334,7 +335,7 @@ async function processSyncAudioChunk(audioData, tabId) {
           .catch(() => {})
 
         if (detectedLang !== 'en') {
-          translateSyncText(text, detectedLang || 'auto', tabId)
+          translateSyncText(text, detectedLang || 'auto', tabId, prevSource)
         }
       }
     }
@@ -343,9 +344,15 @@ async function processSyncAudioChunk(audioData, tabId) {
   }
 }
 
-async function translateSyncText(text, sourceLang, tabId) {
+async function translateSyncText(text, sourceLang, tabId, prevSource) {
   try {
-    const url = `${GAS_URL}?text=${encodeURIComponent(text)}&source=${sourceLang}&target=en`
+    // Prepend the last chunk of previous source text as context so the
+    // translator can disambiguate pronouns, references, and fragmented
+    // speech. deduplicateText() will strip the repeated portion off the
+    // result before it gets appended to the cumulative English.
+    const context = (prevSource || '').slice(-300).trim()
+    const fullText = context ? context + ' ' + text : text
+    const url = `${GAS_URL}?text=${encodeURIComponent(fullText)}&source=${sourceLang}&target=en`
 
     const response = await fetch(url)
     if (!response.ok) throw new Error('Translation failed: ' + response.status)
