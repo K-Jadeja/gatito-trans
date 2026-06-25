@@ -309,6 +309,16 @@ async function processChunk(blob, chunkId) {
     const result = await response.json()
     let frenchText = result.text?.trim()
 
+    // Whisper fires well-known hallucination phrases ("Subtitles by the
+    // Amara.org community", "Thanks for watching", etc.) when the audio is
+    // silent or unclear (music, applause, blank intro/outro). Use the
+    // per-segment confidence metrics from verbose_json plus a small phrase
+    // blocklist to drop those chunks before they pollute the transcript.
+    if (isLikelyHallucination(result) || isKnownHallucination(frenchText)) {
+      console.log('[Offscreen] Dropping hallucinated chunk:', frenchText?.substring(0, 80))
+      return
+    }
+
     // If the user has locked a source language via the badge, force that.
     // Otherwise let Whisper's guess flow through so the badge can keep
     // tracking the audio until the user confirms.
@@ -413,4 +423,61 @@ function deduplicateText(prevText, newText) {
     }
   }
   return newText
+}
+
+// ── Whisper hallucination filtering ──
+// verbose_json gives per-segment no_speech_prob (silent audio), avg_logprob
+// (model confidence), and compression_ratio (repetitive output). Whisper
+// fires the same handful of well-known phrases when audio is unclear, so we
+// also blocklist the worst offenders explicitly.
+
+const NO_SPEECH_THRESHOLD = 0.6
+const LOW_CONFIDENCE_THRESHOLD = -0.8
+const COMPRESSION_THRESHOLD = 2.4
+
+const HALLUCINATION_PATTERNS = [
+  /\bsubtitles?\s+by\s+(the\s+)?(amara\.org\s+)?community\b/i,
+  /\bthanks?\s+for\s+watching\b/i,
+  /\bplease\s+(like\s+(and|&)\s+)?subscribe\b/i,
+  /\bdon'?t\s+forget\s+to\s+(like|subscribe)\b/i,
+  /\bsmash\s+(the\s+)?like\s+button\b/i,
+  /\bsee\s+you\s+(in\s+the\s+)?next\s+(video|one|time)\b/i,
+  /\bclick\s+the\s+(bell|notification)\b/i,
+]
+
+function isLikelyHallucination(result) {
+  const segments = result?.segments
+  if (!Array.isArray(segments) || segments.length === 0) return false
+
+  let noSpeechSum = 0
+  let logProbSum = 0
+  let compressionSum = 0
+  let noSpeechCount = 0
+  let logProbCount = 0
+  let compressionCount = 0
+
+  for (const seg of segments) {
+    if (typeof seg.no_speech_prob === 'number') {
+      noSpeechSum += seg.no_speech_prob
+      noSpeechCount++
+    }
+    if (typeof seg.avg_logprob === 'number') {
+      logProbSum += seg.avg_logprob
+      logProbCount++
+    }
+    if (typeof seg.compression_ratio === 'number') {
+      compressionSum += seg.compression_ratio
+      compressionCount++
+    }
+  }
+
+  if (noSpeechCount && noSpeechSum / noSpeechCount > NO_SPEECH_THRESHOLD) return true
+  if (logProbCount && logProbSum / logProbCount < LOW_CONFIDENCE_THRESHOLD) return true
+  if (compressionCount && compressionSum / compressionCount > COMPRESSION_THRESHOLD) return true
+  return false
+}
+
+function isKnownHallucination(text) {
+  if (!text) return false
+  return HALLUCINATION_PATTERNS.some((p) => p.test(text))
 }
