@@ -437,12 +437,7 @@ const COMPRESSION_THRESHOLD = 2.4
 
 const HALLUCINATION_PATTERNS = [
   /\bsubtitles?\s+by\s+(the\s+)?(amara\.org\s+)?community\b/i,
-  /\bthanks?\s+for\s+watching\b/i,
-  /\bplease\s+(like\s+(and|&)\s+)?subscribe\b/i,
-  /\bdon'?t\s+forget\s+to\s+(like|subscribe)\b/i,
-  /\bsmash\s+(the\s+)?like\s+button\b/i,
-  /\bsee\s+you\s+(in\s+the\s+)?next\s+(video|one|time)\b/i,
-  /\bclick\s+the\s+(bell|notification)\b/i,
+  // Only the Amara phrase — user confirmed everything else is fine.
 ]
 
 function isLikelyHallucination(result) {
