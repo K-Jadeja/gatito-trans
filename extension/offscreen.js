@@ -5,13 +5,32 @@
 let isCapturing = false
 let mediaStream = null
 let mediaRecorder = null
-let audioChunks = []
 let chunkCount = 0
 let currentKeyIndex = 0
 let lastFrenchContext = ''
 let lastEnglishContext = ''
 let targetTabId = null
-let recordInterval = null
+let flushInterval = null
+
+// VAD + sliding window state
+let audioContext = null
+let analyser = null
+let rmsBuffer = null
+let chunkBuffer = [] // rolling queue of Blob slices, ~TIMESLICE_MS each
+let lastSpeechAt = 0 // performance.now() of the most recent detected voice activity
+let lastFlushAt = 0
+let isProcessing = false
+let pendingChunks = []
+
+// Sliding window tuning — chosen so we don't cut mid-utterance and so each
+// Whisper call has enough audio on either side to resolve phonemes.
+const TIMESLICE_MS = 500
+const MIN_BUFFER_MS = 2500 // wait for at least 2.5s of new audio before flushing
+const MAX_BUFFER_MS = 7000 // hard cap — force flush if buffer grows this long
+const MAX_INTERVAL_MS = 5500 // force flush at least this often even mid-speech
+const OVERLAP_CHUNKS = 3 // keep last 1.5s as overlap into the next chunk
+const SILENCE_THRESHOLD = 0.012 // RMS below this counts as silence
+const MIN_SILENCE_MS = 550 // silence must last this long to trigger a flush
 
 const LANG_TO_CODE = {
   english: 'en', french: 'fr', spanish: 'es', german: 'de',
@@ -51,6 +70,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       chunkCount = 0
       detectedLang = null
       lockedLang = null
+      chunkBuffer = []
+      pendingChunks = []
       break
 
     case 'setLangLock':
@@ -75,6 +96,11 @@ async function startCapture(streamId) {
   lastFrenchContext = ''
   lastEnglishContext = ''
   chunkCount = 0
+  chunkBuffer = []
+  pendingChunks = []
+  isProcessing = false
+  lastSpeechAt = 0
+  lastFlushAt = 0
 
   try {
     // Capture audio using the stream ID
@@ -89,68 +115,48 @@ async function startCapture(streamId) {
 
     console.log('[Offscreen] Got media stream')
 
-    // Create audio context to pass through audio so user can hear it
-    const audioContext = new AudioContext()
+    // Audio context for passthrough + VAD
+    audioContext = new AudioContext()
     const source = audioContext.createMediaStreamSource(mediaStream)
     const destination = audioContext.createMediaStreamDestination()
     source.connect(destination)
-    source.connect(audioContext.destination) // Connect to speakers
-    console.log('[Offscreen] Audio passthrough enabled')
+    source.connect(audioContext.destination) // passthrough to speakers
 
-    // Setup recorder
+    analyser = audioContext.createAnalyser()
+    analyser.fftSize = 512
+    analyser.smoothingTimeConstant = 0.4
+    source.connect(analyser) // tap for VAD — does not affect playback
+    rmsBuffer = new Uint8Array(analyser.fftSize)
+    console.log('[Offscreen] Audio passthrough + VAD enabled')
+
+    // Recorder — continuous; we slice on silence instead of fixed intervals
     mediaRecorder = new MediaRecorder(mediaStream, {
       mimeType: 'audio/webm;codecs=opus',
     })
 
-    audioChunks = []
-
     mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) {
-        audioChunks.push(e.data)
-      }
+      if (e.data.size === 0) return
+      chunkBuffer.push(e.data)
+
+      const rms = getCurrentRMS()
+      if (rms >= SILENCE_THRESHOLD) lastSpeechAt = performance.now()
+
+      evaluateFlush()
     }
 
-    mediaRecorder.onstop = () => {
-      if (audioChunks.length > 0 && isCapturing) {
-        const blob = new Blob(audioChunks, { type: 'audio/webm' })
-        audioChunks = []
-
-        if (blob.size > 2000) {
-          processChunk(blob, ++chunkCount)
-        }
-
-        // Start next recording
-        if (isCapturing && mediaRecorder && mediaRecorder.state === 'inactive') {
-          try {
-            mediaRecorder.start()
-          } catch (e) {
-            console.error('[Offscreen] Failed to restart recorder:', e)
-          }
-        }
-      }
-    }
-
-    // Start recording
-    mediaRecorder.start()
+    mediaRecorder.start(TIMESLICE_MS)
     isCapturing = true
 
-    // Record chunks every 3 seconds
-    recordInterval = setInterval(() => {
-      if (isCapturing && mediaRecorder && mediaRecorder.state === 'recording') {
-        try {
-          mediaRecorder.stop()
-        } catch (e) {
-          console.error('[Offscreen] Failed to stop recorder:', e)
-        }
-      }
-    }, 3000)
+    // Periodic evaluator covers the case where ondataavailable hasn't fired
+    // in a while (silence produces no chunks) but we still need to enforce
+    // MAX_INTERVAL_MS.
+    flushInterval = setInterval(evaluateFlush, 400)
 
     console.log('[Offscreen] Capture started successfully')
   } catch (err) {
     console.error('[Offscreen] Failed to start capture:', err)
     isCapturing = false
 
-    // Notify background of error
     chrome.runtime.sendMessage({
       action: 'captureError',
       error: err.message,
@@ -163,9 +169,9 @@ function stopCapture() {
   console.log('[Offscreen] Stopping capture...')
   isCapturing = false
 
-  if (recordInterval) {
-    clearInterval(recordInterval)
-    recordInterval = null
+  if (flushInterval) {
+    clearInterval(flushInterval)
+    flushInterval = null
   }
 
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
@@ -179,27 +185,113 @@ function stopCapture() {
     mediaStream = null
   }
 
+  if (audioContext) {
+    try {
+      audioContext.close()
+    } catch (e) {}
+    audioContext = null
+    analyser = null
+    rmsBuffer = null
+  }
+
+  chunkBuffer = []
+  pendingChunks = []
+
   console.log('[Offscreen] Capture stopped')
 }
 
+// ── VAD + sliding window ──
+
+function getCurrentRMS() {
+  if (!analyser || !rmsBuffer) return 1
+  analyser.getByteTimeDomainData(rmsBuffer)
+  let sum = 0
+  for (let i = 0; i < rmsBuffer.length; i++) {
+    const v = (rmsBuffer[i] - 128) / 128
+    sum += v * v
+  }
+  return Math.sqrt(sum / rmsBuffer.length)
+}
+
+function evaluateFlush() {
+  if (!isCapturing || chunkBuffer.length === 0) return
+
+  const bufferMs = chunkBuffer.length * TIMESLICE_MS
+  if (bufferMs < MIN_BUFFER_MS) return
+
+  const now = performance.now()
+  const rms = getCurrentRMS()
+  const silentFor = rms < SILENCE_THRESHOLD ? now - lastSpeechAt : 0
+
+  const endOfSpeech = silentFor >= MIN_SILENCE_MS
+  const bufferTooLong = bufferMs >= MAX_BUFFER_MS
+  const intervalExceeded = now - lastFlushAt >= MAX_INTERVAL_MS
+
+  if (endOfSpeech || bufferTooLong || intervalExceeded) {
+    flushBuffer()
+  }
+}
+
+function flushBuffer() {
+  // Need strictly more than the overlap so the next chunk has audio to
+  // inherit; otherwise keep accumulating.
+  if (chunkBuffer.length <= OVERLAP_CHUNKS) return
+
+  const toProcess = chunkBuffer.slice(0, chunkBuffer.length - OVERLAP_CHUNKS)
+  const toRetain = chunkBuffer.slice(chunkBuffer.length - OVERLAP_CHUNKS)
+
+  chunkBuffer = toRetain
+  lastFlushAt = performance.now()
+
+  const blob = new Blob(toProcess, { type: 'audio/webm' })
+  if (blob.size > 2000) {
+    pendingChunks.push(blob)
+    processQueue()
+  }
+}
+
+async function processQueue() {
+  if (isProcessing) return
+  while (pendingChunks.length > 0 && isCapturing) {
+    isProcessing = true
+    const blob = pendingChunks.shift()
+    try {
+      await processChunk(blob, ++chunkCount)
+    } catch (e) {
+      console.error('[Offscreen] Chunk processing threw:', e)
+    }
+    isProcessing = false
+  }
+}
+
 async function processChunk(blob, chunkId) {
-  console.log('[Offscreen] Processing chunk', chunkId)
+  console.log('[Offscreen] Processing chunk', chunkId, 'size', blob.size)
 
   try {
     // Rotate API keys
     const apiKey = GROQ_API_KEYS[currentKeyIndex]
     currentKeyIndex = (currentKeyIndex + 1) % GROQ_API_KEYS.length
 
-    // Create form data
+    // Whisper prompt: bias toward punctuated output and pin the language.
+    // Hint first, context last — if Groq token-truncates, the older
+    // punctuation primer is the cheaper thing to lose.
+    let prompt = ''
+    if (detectedLang === 'ja') {
+      prompt = 'おはようございます。今日はいい天気ですね。明日はどこへ行きますか？ '
+    }
+    const ctx = lastFrenchContext.slice(-180)
+    if (ctx) {
+      const trimmed = ctx.replace(/\s+\S*$/, '')
+      if (trimmed && !/[.!?。]$/.test(trimmed)) prompt += trimmed + '.'
+      else if (trimmed) prompt += trimmed
+    }
+
     const formData = new FormData()
     formData.append('file', new File([blob], 'audio.webm', { type: 'audio/webm' }))
     formData.append('model', 'whisper-large-v3')
     formData.append('response_format', 'verbose_json')
-    if (lastFrenchContext) {
-      formData.append('prompt', lastFrenchContext.slice(-224))
-    }
+    if (prompt) formData.append('prompt', prompt.slice(-224))
 
-    // Transcribe with Groq
     const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}` },
@@ -228,13 +320,13 @@ async function processChunk(blob, chunkId) {
 
     if (frenchText) {
       const prevSource = lastFrenchContext
-      // Deduplicate
+      // Deduplicate the overlap portion that Whisper re-transcribed because
+      // we keep ~1.5s of audio as sliding-window overlap.
       frenchText = deduplicateText(prevSource, frenchText)
 
       if (frenchText) {
         lastFrenchContext = prevSource + frenchText + ' '
 
-        // Send to background to forward to content script
         chrome.runtime.sendMessage({
           action: 'transcriptionComplete',
           french: lastFrenchContext,
@@ -242,7 +334,6 @@ async function processChunk(blob, chunkId) {
           tabId: targetTabId,
         })
 
-        // Translate (skip if source is already the target language)
         if (detectedLang !== TARGET_LANG) {
           translateText(frenchText, detectedLang || 'auto', prevSource)
         }
@@ -257,11 +348,11 @@ async function translateText(text, sourceLang = 'auto', prevSource) {
   console.log('[Offscreen] Translating:', text.substring(0, 50) + '...')
 
   try {
-    // Prepend the last chunk of previous source text as context so the
-    // translator can disambiguate pronouns, references, and fragmented
-    // speech. deduplicateText() will strip the repeated portion off the
-    // result before it gets appended to the cumulative English.
-    const context = (prevSource || '').slice(-300).trim()
+    // Pass a wider window of previous source text so the translator has
+    // enough context to disambiguate pronouns and fragmented speech.
+    // deduplicateText() strips the repeated portion off the result before
+    // it gets appended to the cumulative English.
+    const context = (prevSource || '').slice(-600).trim()
     const fullText = context ? context + ' ' + text : text
     const url = `${GAS_URL}?text=${encodeURIComponent(fullText)}&source=${sourceLang}&target=${TARGET_LANG}`
     console.log('[Offscreen] GAS URL:', url.substring(0, 100) + '...')
@@ -281,15 +372,12 @@ async function translateText(text, sourceLang = 'auto', prevSource) {
 
     if (englishText?.trim()) {
       englishText = englishText.trim()
-
-      // Deduplicate
       englishText = deduplicateText(lastEnglishContext, englishText)
 
       if (englishText) {
         lastEnglishContext += englishText + ' '
         console.log('[Offscreen] Sending translation, length:', lastEnglishContext.length)
 
-        // Send to background
         chrome.runtime.sendMessage({
           action: 'translationComplete',
           english: lastEnglishContext,
@@ -315,7 +403,9 @@ function deduplicateText(prevText, newText) {
   const newWords = newText.split(/\s+/)
   const newWordsLower = newText.toLowerCase().split(/\s+/)
 
-  for (let overlap = Math.min(5, prevWords.length, newWords.length); overlap >= 1; overlap--) {
+  // Probe up to 12 words of overlap — sliding-window chunks can re-transcribe
+  // a longer tail than the old 3s fixed chunks did.
+  for (let overlap = Math.min(12, prevWords.length, newWords.length); overlap >= 1; overlap--) {
     const prevEnd = prevWords.slice(-overlap)
     const newStart = newWordsLower.slice(0, overlap)
     if (prevEnd.join(' ') === newStart.join(' ')) {

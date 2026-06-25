@@ -327,14 +327,26 @@ async function processSyncAudioChunk(audioData, tabId) {
 
     if (blob.size < 2000) return
 
+    // Whisper prompt: hint first, context last — if Groq token-truncates,
+    // the punctuation primer is the cheaper thing to lose.
+    const prevSource = syncLastFrench[tabId] || ''
+    let prompt = ''
+    const detectedGuess = syncLockedLang[tabId] || null
+    if (detectedGuess === 'ja') {
+      prompt = 'おはようございます。今日はいい天気ですね。明日はどこへ行きますか？ '
+    }
+    const ctx = prevSource.slice(-180)
+    if (ctx) {
+      const trimmed = ctx.replace(/\s+\S*$/, '')
+      if (trimmed && !/[.!?。]$/.test(trimmed)) prompt += trimmed + '.'
+      else if (trimmed) prompt += trimmed
+    }
+
     const formData = new FormData()
     formData.append('file', blob, 'audio.webm')
     formData.append('model', 'whisper-large-v3')
     formData.append('response_format', 'verbose_json')
-
-    if (syncLastFrench[tabId]) {
-      formData.append('prompt', syncLastFrench[tabId].slice(-224))
-    }
+    if (prompt) formData.append('prompt', prompt.slice(-224))
 
     const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
@@ -353,18 +365,18 @@ async function processSyncAudioChunk(audioData, tabId) {
     // If the user has locked a source language via the badge, force that.
     // Otherwise let Whisper's guess flow through so the badge can keep
     // tracking the audio until the user confirms.
+    let detectedLang = null
     if (result.language) {
       const guessed =
         LANG_TO_CODE[result.language.toLowerCase()] || result.language.substring(0, 2).toLowerCase()
-      if (syncLockedLang[tabId]) {
-        detectedLang = syncLockedLang[tabId]
-      } else {
-        detectedLang = guessed
-      }
+      detectedLang = syncLockedLang[tabId] || guessed
+    } else if (syncLockedLang[tabId]) {
+      detectedLang = syncLockedLang[tabId]
     }
 
     if (text) {
-      const prevSource = syncLastFrench[tabId] || ''
+      // Deduplicate the overlap portion that Whisper re-transcribed because
+      // we keep ~1.5s of audio as sliding-window overlap.
       text = deduplicateText(prevSource, text)
 
       if (text) {
@@ -378,8 +390,8 @@ async function processSyncAudioChunk(audioData, tabId) {
           })
           .catch(() => {})
 
-        if (detectedLang !== 'en') {
-          translateSyncText(text, detectedLang || 'auto', tabId, prevSource)
+        if (detectedLang && detectedLang !== 'en') {
+          translateSyncText(text, detectedLang, tabId, prevSource)
         }
       }
     }
@@ -390,11 +402,11 @@ async function processSyncAudioChunk(audioData, tabId) {
 
 async function translateSyncText(text, sourceLang, tabId, prevSource) {
   try {
-    // Prepend the last chunk of previous source text as context so the
-    // translator can disambiguate pronouns, references, and fragmented
-    // speech. deduplicateText() will strip the repeated portion off the
-    // result before it gets appended to the cumulative English.
-    const context = (prevSource || '').slice(-300).trim()
+    // Pass a wider window of previous source text so the translator has
+    // enough context to disambiguate pronouns and fragmented speech.
+    // deduplicateText() strips the repeated portion off the result before
+    // it gets appended to the cumulative English.
+    const context = (prevSource || '').slice(-600).trim()
     const fullText = context ? context + ' ' + text : text
     const url = `${GAS_URL}?text=${encodeURIComponent(fullText)}&source=${sourceLang}&target=en`
 
@@ -434,7 +446,9 @@ function deduplicateText(prevText, newText) {
   const newWords = newText.split(/\s+/)
   const newWordsLower = newText.toLowerCase().split(/\s+/)
 
-  for (let overlap = Math.min(5, prevWords.length, newWords.length); overlap >= 1; overlap--) {
+  // Probe up to 12 words of overlap — sliding-window chunks can re-transcribe
+  // a longer tail than the old 3s fixed chunks did.
+  for (let overlap = Math.min(12, prevWords.length, newWords.length); overlap >= 1; overlap--) {
     const prevEnd = prevWords.slice(-overlap)
     const newStart = newWordsLower.slice(0, overlap)
     if (prevEnd.join(' ') === newStart.join(' ')) {

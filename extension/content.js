@@ -558,6 +558,18 @@
   })
 
   // ══════════════════════════════════════════════════════════════════
+  // VAD + SLIDING WINDOW (audio chunking tuned to natural speech)
+  // ══════════════════════════════════════════════════════════════════
+
+  const TIMESLICE_MS = 500
+  const MIN_BUFFER_MS = 2500 // wait for at least 2.5s of new audio before flushing
+  const MAX_BUFFER_MS = 7000 // hard cap — force flush if buffer grows this long
+  const MAX_INTERVAL_MS = 5500 // force flush at least this often even mid-speech
+  const OVERLAP_CHUNKS = 3 // keep last 1.5s as overlap into the next chunk
+  const SILENCE_THRESHOLD = 0.012 // RMS below this counts as silence
+  const MIN_SILENCE_MS = 550 // silence must last this long to trigger a flush
+
+  // ══════════════════════════════════════════════════════════════════
   // SYNCPLAYER
   // ══════════════════════════════════════════════════════════════════
 
@@ -578,6 +590,14 @@
       this.active = false
       this._loading = false
       this._loadStart = 0
+      // VAD + sliding window audio state
+      this._audioCtx = null
+      this._analyser = null
+      this._rmsBuf = null
+      this._chunkBuffer = []
+      this._lastSpeechAt = 0
+      this._lastFlushAt = 0
+      this._flushTimer = null
     }
 
     start() {
@@ -599,10 +619,15 @@
 
     stop() {
       this.active = false
+      if (this._flushTimer) { clearInterval(this._flushTimer); this._flushTimer = null }
       if (this.audioRecorder?.state !== 'inactive') this.audioRecorder.stop()
       if (this.videoRecorder?.state !== 'inactive') this.videoRecorder.stop()
       this.audioStream?.getTracks().forEach((t) => t.stop())
       this.videoStream?.getTracks().forEach((t) => t.stop())
+      if (this._audioCtx) { try { this._audioCtx.close() } catch (e) {} this._audioCtx = null }
+      this._analyser = null
+      this._rmsBuf = null
+      this._chunkBuffer = []
       if (this.rafId) cancelAnimationFrame(this.rafId)
       if (this.overlay) { this.overlay.pause(); this.overlay.remove() }
       if (this.sourceVideo) {
@@ -614,24 +639,101 @@
       if (window.__tscSyncPlayer === this) window.__tscSyncPlayer = null
     }
 
-    // ── Audio → transcription ──
+    // ── Audio → transcription (VAD + sliding window) ──
 
-    startAudioCapture() {
-      const audioOnly = new MediaStream(this.audioStream.getAudioTracks())
-      this.audioRecorder = new MediaRecorder(audioOnly, {
-        mimeType: 'audio/webm;codecs=opus',
-      })
-      this.audioRecorder.ondataavailable = async (e) => {
-        if (!this.active || e.data.size < 2000) return
+    _getRMS() {
+      if (!this._analyser || !this._rmsBuf) return 1
+      this._analyser.getByteTimeDomainData(this._rmsBuf)
+      let sum = 0
+      for (let i = 0; i < this._rmsBuf.length; i++) {
+        const v = (this._rmsBuf[i] - 128) / 128
+        sum += v * v
+      }
+      return Math.sqrt(sum / this._rmsBuf.length)
+    }
+
+    _evaluateAudioFlush() {
+      if (!this.active || this._chunkBuffer.length === 0) return
+      const bufferMs = this._chunkBuffer.length * TIMESLICE_MS
+      if (bufferMs < MIN_BUFFER_MS) return
+
+      const now = performance.now()
+      const rms = this._getRMS()
+      const silentFor = rms < SILENCE_THRESHOLD ? now - this._lastSpeechAt : 0
+
+      const endOfSpeech = silentFor >= MIN_SILENCE_MS
+      const bufferTooLong = bufferMs >= MAX_BUFFER_MS
+      const intervalExceeded = now - this._lastFlushAt >= MAX_INTERVAL_MS
+
+      if (endOfSpeech || bufferTooLong || intervalExceeded) {
+        this._flushAudioBuffer()
+      }
+    }
+
+    _flushAudioBuffer() {
+      // Need strictly more than the overlap so the next chunk has audio to
+      // inherit; otherwise keep accumulating.
+      if (this._chunkBuffer.length <= OVERLAP_CHUNKS) return
+
+      const toProcess = this._chunkBuffer.slice(0, this._chunkBuffer.length - OVERLAP_CHUNKS)
+      const toRetain = this._chunkBuffer.slice(this._chunkBuffer.length - OVERLAP_CHUNKS)
+
+      this._chunkBuffer = toRetain
+      this._lastFlushAt = performance.now()
+
+      const blob = new Blob(toProcess, { type: 'audio/webm' })
+      if (blob.size < 2000) return
+
+      blob.arrayBuffer().then((buf) => {
+        if (!this.active) return
         try {
-          const buf = await e.data.arrayBuffer()
           chrome.runtime.sendMessage({
             action: 'processAudioChunk',
             audioData: Array.from(new Uint8Array(buf)),
           })
         } catch (e) {}
+      })
+    }
+
+    startAudioCapture() {
+      const audioOnly = new MediaStream(this.audioStream.getAudioTracks())
+
+      // VAD tap on the same audio source
+      try {
+        this._audioCtx = new AudioContext()
+        const src = this._audioCtx.createMediaStreamSource(audioOnly)
+        this._analyser = this._audioCtx.createAnalyser()
+        this._analyser.fftSize = 512
+        this._analyser.smoothingTimeConstant = 0.4
+        src.connect(this._analyser)
+        this._rmsBuf = new Uint8Array(this._analyser.fftSize)
+      } catch (e) {
+        console.warn('[SyncPlayer] VAD setup failed, falling back to time-based flush:', e)
       }
-      this.audioRecorder.start(3000)
+
+      this._chunkBuffer = []
+      this._lastSpeechAt = performance.now()
+      this._lastFlushAt = 0
+
+      this.audioRecorder = new MediaRecorder(audioOnly, {
+        mimeType: 'audio/webm;codecs=opus',
+      })
+
+      this.audioRecorder.ondataavailable = (e) => {
+        if (!this.active || e.data.size === 0) return
+        this._chunkBuffer.push(e.data)
+
+        const rms = this._getRMS()
+        if (rms >= SILENCE_THRESHOLD) this._lastSpeechAt = performance.now()
+
+        this._evaluateAudioFlush()
+      }
+
+      this.audioRecorder.start(TIMESLICE_MS)
+
+      // Safety net for long silence stretches where MediaRecorder may not
+      // emit a chunk and we still need to enforce MAX_INTERVAL_MS.
+      this._flushTimer = setInterval(() => this._evaluateAudioFlush(), 400)
     }
 
     // ── Video segments → delayed playback ──
