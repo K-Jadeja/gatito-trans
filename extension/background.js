@@ -76,27 +76,37 @@ chrome.action.onClicked.addListener(async (tab) => {
   const tabId = tab.id
 
   if (activeTranscribers.has(tabId)) {
-    // Close transcriber
+    // Hide path — tear everything down defensively, regardless of mode.
     const state = activeTranscribers.get(tabId)
 
-    if (state.isCapturing && state.mode === 'classic') {
-      chrome.runtime.sendMessage({
-        action: 'stopCapture',
-        target: 'offscreen',
-      })
-    }
-
+    // 1) Tell the content script to stop its syncPlayer / recorder / UI.
+    //    closeTranscriber is a no-op if the content script is already gone.
     try {
       await chrome.tabs.sendMessage(tabId, { action: 'closeTranscriber' })
     } catch (e) {}
 
-    activeTranscribers.delete(tabId)
+    // 2) Defensively tell the offscreen to stop, even when state.mode is
+    //    sync — if a prior classic capture leaked an offscreen, this will
+    //    shut it down.
+    chrome.runtime.sendMessage({ action: 'stopCapture', target: 'offscreen' })
 
-    if (state.mode === 'classic') {
-      cleanupClassic()
-    }
+    // 3) Drop per-tab state and bookkeeping.
+    activeTranscribers.delete(tabId)
+    delete syncLastFrench[tabId]
+    delete syncLastEnglish[tabId]
+    delete syncLockedLang[tabId]
+
+    cleanupClassic()
   } else {
-    // Inject transcriber UI
+    // Show path — but first ensure no stale offscreen is holding the tab
+    // capture stream, otherwise the user's Start click will race the
+    // release and fail with "active stream".
+    if (await hasOffscreenDocument()) {
+      chrome.runtime.sendMessage({ action: 'stopCapture', target: 'offscreen' })
+      await closeOffscreenDocument()
+      await new Promise((r) => setTimeout(r, 200))
+    }
+
     try {
       await chrome.scripting.executeScript({
         target: { tabId: tabId },
@@ -210,14 +220,25 @@ async function handleContentScriptMessage(request, tabId, sendResponse) {
 
 async function handleStartCapture(tabId, sendResponse) {
   try {
+    // If a previous capture left an offscreen around (e.g. user toggled the
+    // extension off and on quickly), force it shut so Chrome releases the
+    // tab's stream handle before we ask for a new one. Without this we
+    // hit "Cannot capture a tab with an active stream" because the old
+    // capture is technically still being torn down.
+    if (await hasOffscreenDocument()) {
+      chrome.runtime.sendMessage({ action: 'stopCapture', target: 'offscreen' })
+      await closeOffscreenDocument()
+      await new Promise((r) => setTimeout(r, 300))
+    }
+
     await setupOffscreenDocument()
 
     // tabCapture.getMediaStreamId can briefly fail with "active stream"
-    // after a previous capture was just torn down — Chrome hasn't released
-    // the tab's stream handle yet. Retry a few times before giving up.
+    // even after the offscreen is destroyed — Chrome hasn't released the
+    // tab's stream handle yet. Retry with longer backoff before giving up.
     let streamId = null
     let lastErr = null
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 10; attempt++) {
       try {
         streamId = await chrome.tabCapture.getMediaStreamId({
           targetTabId: tabId,
@@ -226,7 +247,7 @@ async function handleStartCapture(tabId, sendResponse) {
       } catch (e) {
         lastErr = e
         console.warn(`[Background] tabCapture attempt ${attempt + 1} failed:`, e.message)
-        await new Promise((r) => setTimeout(r, 300))
+        await new Promise((r) => setTimeout(r, 500))
       }
     }
 
