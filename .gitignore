@@ -46,7 +46,6 @@ vite.config.ts
 public/
 src/
 LICENSE
-README.md
 TODO
 .eslintignore
 .eslintrc.cjs
