@@ -476,3 +476,40 @@ function isKnownHallucination(text) {
   if (!text) return false
   return HALLUCINATION_PATTERNS.some((p) => p.test(text))
 }
+
+// ── Wrong-script filter ──
+// When the source audio is unclear, Whisper sometimes mixes scripts in one
+// chunk (e.g. Japanese kanji next to Italian/English words). The NMT then
+// fails to translate the foreign-script characters and they leak through
+// into the English line. If the chunk is mostly in a script that doesn't
+// match the locked/detected language, drop it as a hallucination.
+const SCRIPT_RANGES = {
+  ja: /[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]/g,
+  ko: /[\uac00-\ud7af\u1100-\u11ff]/g,
+  zh: /[\u4e00-\u9fff]/g,
+  ru: /[\u0400-\u04ff]/g,
+  ar: /[\u0600-\u06ff]/g,
+  hi: /[\u0900-\u097f]/g,
+  th: /[\u0e00-\u0e7f]/g,
+  el: /[\u0370-\u03ff]/g,
+  he: /[\u0590-\u05ff]/g,
+}
+// Latin-based langs share the Latin script
+const LATIN_PATTERN = /[a-zA-Z\u00c0-\u024f]/g
+const LATIN_LANGS = new Set([
+  'en', 'fr', 'es', 'de', 'it', 'pt', 'nl', 'pl', 'sv',
+  'no', 'da', 'fi', 'cs', 'hu', 'ro', 'id', 'vi', 'tr',
+  'uk',
+])
+
+function isMostlyCorrectScript(text, lang) {
+  if (!lang || !text) return true
+  const pattern = LATIN_LANGS.has(lang) ? LATIN_PATTERN : SCRIPT_RANGES[lang]
+  if (!pattern) return true
+  // Strip whitespace + punctuation; only the meaningful content matters.
+  const significant = text.replace(/[\s\p{P}]/gu, '')
+  if (significant.length < 4) return true // too short to judge
+
+  const matches = significant.match(pattern) || []
+  return matches.length / significant.length > 0.4
+}
